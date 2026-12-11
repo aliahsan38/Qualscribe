@@ -1,0 +1,114 @@
+# Builds the desktop app for Windows, Mac and Linux and publishes a GitHub Release.
+# Trigger: push a tag like v1.0.1  (git tag v1.0.1 && git push origin v1.0.1)
+name: Build and release desktop app
+
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update && sudo apt-get install -y libegl1 libxkbcommon0 libgl1
+      - run: pip install -r desktop/requirements.txt pytest
+      - run: python -m pytest tests -q
+        env: { QT_QPA_PLATFORM: offscreen }
+
+  firestore-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
+      - run: npm install
+        working-directory: firebase
+      - run: npm test
+        working-directory: firebase
+
+  build:
+    needs: [test, firestore-rules]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: Qualscribe-Windows.zip
+          - os: macos-latest
+            artifact: Qualscribe-Mac.zip
+          - os: ubuntu-22.04
+            artifact: Qualscribe-Linux.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Check version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          V=$(python -c "import re;print(re.search(r'__version__ = \"(.+?)\"', open('desktop/qualscribe/__init__.py').read()).group(1))")
+          [ "v$V" = "${GITHUB_REF_NAME}" ] || { echo "Tag ${GITHUB_REF_NAME} does not match __version__ $V"; exit 1; }
+      - run: pip install -r desktop/requirements.txt pyinstaller pillow
+      - name: Build
+        shell: bash
+        working-directory: desktop
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then ICON=qualscribe/assets/icon.ico; else ICON=qualscribe/assets/icon.png; fi
+          pyinstaller --noconfirm --clean --windowed --name "Qualscribe" --icon "$ICON" \
+            --osx-bundle-identifier org.qualscribe.desktop \
+            --collect-all imageio_ffmpeg --collect-data docx --add-data "qualscribe/assets:qualscribe/assets" \
+            --exclude-module numpy --exclude-module PIL --exclude-module uvloop --exclude-module tkinter --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.Qt3DCore \
+            main.py
+      - name: Self-test the built app
+        shell: bash
+        working-directory: desktop/dist
+        env: { QT_QPA_PLATFORM: offscreen }
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then "Qualscribe/Qualscribe.exe" --selftest
+          elif [ "$RUNNER_OS" = "macOS" ]; then "Qualscribe.app/Contents/MacOS/Qualscribe" --selftest
+          else "Qualscribe/Qualscribe" --selftest; fi
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "desktop/dist/Qualscribe" -DestinationPath "${{ matrix.artifact }}"
+      - name: Package (Mac)
+        if: runner.os == 'macOS'
+        run: cd desktop/dist && ditto -c -k --keepParent "Qualscribe.app" "../../${{ matrix.artifact }}"
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf "${{ matrix.artifact }}" -C desktop/dist "Qualscribe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { merge-multiple: true }
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Qualscribe-Windows.zip
+            Qualscribe-Mac.zip
+            Qualscribe-Linux.tar.gz
+          generate_release_notes: true

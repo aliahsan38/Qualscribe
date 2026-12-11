@@ -1,0 +1,56 @@
+rules_version = '2';
+
+// Qualscribe - who may read and write what.
+//  users/{uid}   : a person's profile and access status
+//  apiKeys/{uid} : the Gemini key given to that person
+//  admins/{uid}  : administrators (create these by hand in the Firebase console)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isSelf(uid) { return signedIn() && request.auth.uid == uid; }
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    match /admins/{uid} {
+      allow get: if isSelf(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;            // only through the Firebase console
+    }
+
+    match /users/{uid} {
+      allow read: if isSelf(uid) || isAdmin();
+
+      // A person can create their own profile, starting as "new" or "requested" - never "approved".
+      allow create: if isAdmin() || (isSelf(uid)
+        && request.resource.data.keys().hasOnly(
+             ['email', 'name', 'affiliation', 'note', 'status', 'requested_at', 'created_at',
+              'device_id', 'device_name', 'last_seen'])
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.status in ['new', 'requested']);
+
+      // A person may edit their details, register their computer, and ask for access
+      // (new/rejected -> requested). Only an admin can approve, reject or revoke.
+      allow update: if isAdmin() || (isSelf(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+             ['name', 'affiliation', 'note', 'status', 'requested_at', 'device_id', 'device_name', 'last_seen'])
+        && (request.resource.data.status == resource.data.status
+            || (request.resource.data.status == 'requested' && resource.data.status in ['new', 'rejected'])));
+
+      allow delete: if isAdmin();
+    }
+
+    match /apiKeys/{uid} {
+      // Only the person it belongs to (while approved) and admins can read a key.
+      allow get: if isAdmin() || (isSelf(uid)
+        && get(/databases/$(database)/documents/users/$(uid)).data.status == 'approved');
+      allow list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
